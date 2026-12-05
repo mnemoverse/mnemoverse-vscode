@@ -31,12 +31,8 @@ name: publish
 #   openvsx      Publishes that exact .vsix to Open VSX with OVSX_PAT.
 #                Runs in the `openvsx` environment.
 #   marketplace  Publishes that exact .vsix to the VS Code Marketplace.
-#                Runs in the `marketplace` environment. Auth: Microsoft Entra
-#                ID (azure/login + `vsce --azure-credential`) when the
-#                AZURE_CLIENT_ID variable is set, else the VSCE_PAT secret.
-#                VSCE_PAT is an Azure DevOps global PAT, and those stop
-#                working on 2026-12-01; see the owner checklist in
-#                docs/RELEASING.md.
+#                Uses Marketplace Trusted Publishing when enabled, then
+#                the configured Entra identity or PAT when it is disabled.
 #   release      Creates the GitHub release with the .vsix attached, if at
 #                least one store succeeded. The job summary and the release
 #                notes say, per store, whether this run uploaded the .vsix or
@@ -72,7 +68,8 @@ name: publish
 #                               repository secret. Not on `marketplace`:
 #                               the openvsx job cannot read that one.
 #   VSCE_PAT          secret    Azure DevOps PAT, Marketplace (Manage) scope.
-#                               Fallback only; delete after the Entra switch.
+#                               Used when neither federated credential is selected.
+#   MARKETPLACE_TRUSTED_PUBLISHING  variable  Set to true after testing the publisher policy.
 #   AZURE_CLIENT_ID   variable  Client ID of the user-assigned managed
 #                               identity that is a member of publisher
 #                               Mnemoverse. Setting it switches the
@@ -108,8 +105,12 @@ on:
     inputs:
       tag:
         description: "Existing tag to publish, e.g. v0.4.0 or v0.3.0-pre"
-        required: true
+        required: false
         type: string
+      check_trusted_publishing:
+        description: "Test the Marketplace Trusted Publishing policy only (leave tag empty)"
+        type: boolean
+        default: false
 
 # Nothing by default; each job asks for what it needs.
 permissions: {}
@@ -127,8 +128,43 @@ defaults:
     shell: bash
 
 jobs:
+  check-trusted-publishing:
+    name: Verify Marketplace Trusted Publishing
+    if: github.event_name == 'workflow_dispatch' && inputs.check_trusted_publishing
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: marketplace
+    permissions:
+      id-token: write
+    steps:
+      # The policy is bound to this workflow filename and environment.
+      # Discard both credentials in memory and report only HTTP status on failure.
+      - name: Exchange a GitHub OIDC token for a Marketplace credential
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          const tokenUrl = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+          tokenUrl.searchParams.set('audience', 'marketplace.visualstudio.com');
+          const github = await fetch(tokenUrl, {
+            headers: { Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
+          });
+          if (!github.ok) throw new Error(`GitHub OIDC request failed (HTTP ${github.status})`);
+          const value = (await github.json().catch(() => null))?.value;
+          if (typeof value !== 'string' || !value) throw new Error('GitHub returned an empty OIDC token');
+          const marketplace = await fetch('https://marketplace.visualstudio.com/_apis/gallery/token?api-version=7.2-preview.1', {
+            method: 'POST',
+            headers: { Authorization: `FederatedToken ${value}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ publisherName: 'Mnemoverse' }),
+          });
+          if (!marketplace.ok) throw new Error(`Marketplace token exchange failed (HTTP ${marketplace.status})`);
+          const credential = (await marketplace.json().catch(() => null))?.credential;
+          if (typeof credential !== 'string' || !credential) throw new Error('Marketplace returned an empty credential');
+          console.log('Marketplace accepted the workflow identity for publisher Mnemoverse.');
+          JS
+
   build:
     name: Build and verify
+    if: github.event_name != 'workflow_dispatch' || !inputs.check_trusted_publishing
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -499,13 +535,12 @@ jobs:
     permissions:
       contents: read
       # Job permissions cannot depend on a variable, so this is requested
-      # even while the PAT fallback is in use. The token it allows is only
-      # accepted by a federated credential that trusts the subject above.
+      # even while the PAT fallback is in use. Both federation modes need it.
       id-token: write
     outputs:
       # "published", or "skipped" when the Marketplace already had this
       # version. Exactly one of the two publish steps runs.
-      outcome: ${{ steps.publish_entra.outputs.outcome || steps.publish_pat.outputs.outcome }}
+      outcome: ${{ steps.publish_federated.outputs.outcome || steps.publish_pat.outputs.outcome }}
     steps:
       - name: Checkout the commit build verified
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -529,7 +564,7 @@ jobs:
           path: dist
 
       - name: Sign in to Azure (Entra ID workload identity)
-        if: vars.AZURE_CLIENT_ID != ''
+        if: vars.MARKETPLACE_TRUSTED_PUBLISHING != 'true' && vars.AZURE_CLIENT_ID != ''
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -538,16 +573,15 @@ jobs:
           # publisher membership, so it may see no subscription at all.
           allow-no-subscriptions: true
 
-      - name: Publish (Entra ID)
-        id: publish_entra
-        if: vars.AZURE_CLIENT_ID != ''
+      - name: Publish with ${{ vars.MARKETPLACE_TRUSTED_PUBLISHING == 'true' && 'Marketplace Trusted Publishing' || 'Entra ID' }}
+        id: publish_federated
+        if: vars.MARKETPLACE_TRUSTED_PUBLISHING == 'true' || vars.AZURE_CLIENT_ID != ''
         env:
+          AUTH_FLAG: ${{ vars.MARKETPLACE_TRUSTED_PUBLISHING == 'true' && '--oidc' || '--azure-credential' }}
           VSIX: dist/${{ needs.build.outputs.vsix }}
           PRERELEASE: ${{ needs.build.outputs.prerelease }}
         run: |
-          # --azure-credential picks up the Azure CLI session azure/login
-          # just created and requests a token for the Azure DevOps resource.
-          ARGS=(publish --packagePath "$VSIX" --azure-credential --skip-duplicate)
+          ARGS=(publish --packagePath "$VSIX" "$AUTH_FLAG" --skip-duplicate)
           if [ "$PRERELEASE" = "true" ]; then
             ARGS+=(--pre-release)
           fi
@@ -563,7 +597,7 @@ jobs:
 
       - name: Publish (VSCE_PAT fallback)
         id: publish_pat
-        if: vars.AZURE_CLIENT_ID == ''
+        if: vars.MARKETPLACE_TRUSTED_PUBLISHING != 'true' && vars.AZURE_CLIENT_ID == ''
         env:
           # vsce's -p defaults to the VSCE_PAT environment variable
           # (@vscode/vsce out/main.js), so the token never goes on the
@@ -576,7 +610,7 @@ jobs:
             echo "::error::Neither the AZURE_CLIENT_ID variable nor the VSCE_PAT secret is set. See docs/RELEASING.md."
             exit 1
           fi
-          echo "::warning::Marketplace publish used VSCE_PAT. Azure DevOps global PATs stop working on 2026-12-01; switch to Entra ID (docs/RELEASING.md, owner checklist)."
+          echo "::warning::Marketplace publish used VSCE_PAT. See docs/RELEASING.md for Trusted Publishing setup."
           ARGS=(publish --packagePath "$VSIX" --skip-duplicate)
           if [ "$PRERELEASE" = "true" ]; then
             ARGS+=(--pre-release)
