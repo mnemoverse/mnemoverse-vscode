@@ -1,7 +1,7 @@
 name: marketplace-auth-check
 
-# Manual check of the credential the publish workflow will use for the
-# VS Code Marketplace. Publishes nothing and consumes no version number.
+# Manual check of a legacy PAT or Entra credential for the VS Code Marketplace.
+# For Trusted Publishing, use the verification input on publish.yml itself.
 #
 # Use it while migrating from VSCE_PAT to Microsoft Entra ID (owner checklist
 # in docs/RELEASING.md): Actions -> marketplace-auth-check -> Run workflow,
@@ -18,7 +18,7 @@ name: marketplace-auth-check
 # inputs first means the variables are set only once the identity works, so
 # there is no window in which releases fail on the Marketplace while
 # VSCE_PAT would still have worked. With the inputs empty, the job tests
-# whatever publish.yml would use now: the variables if set, else VSCE_PAT.
+# the configured Entra identity if set, else VSCE_PAT.
 #
 # What a green run proves: the identity (or PAT) can authenticate to the
 # Marketplace and has *some* role on the publisher. `verify-pat` accepts any
@@ -155,7 +155,4 @@ jobs:
             exit 1
           fi
           npx --no vsce verify-pat Mnemoverse
-          {
-            echo "VSCE_PAT works today. Azure DevOps global PATs stop working on 2026-12-01;"
-            echo "follow the owner checklist in docs/RELEASING.md to switch to Entra ID."
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "VSCE_PAT authenticated to publisher Mnemoverse." >> "$GITHUB_STEP_SUMMARY"

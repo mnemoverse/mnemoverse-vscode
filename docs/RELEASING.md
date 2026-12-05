@@ -11,10 +11,9 @@ The extension is published to two stores from one GitHub Actions workflow,
 Pushing a release tag starts the workflow. Nobody publishes from a laptop:
 `package.json` has no `publish` script on purpose.
 
-> **Deadline: 2026-12-01.** On that date Azure DevOps global PATs stop working,
-> and `VSCE_PAT` is one. Until the [owner checklist](#owner-checklist-marketplace-publishing-without-a-pat-before-2026-12-01)
-> below is done, every release after that date will fail on the Marketplace
-> (Open VSX and the GitHub release still go out).
+For GitHub Actions, configure [Marketplace Trusted Publishing](#marketplace-trusted-publishing)
+and verify the policy before enabling it for releases. Until it is enabled,
+the Marketplace job uses the configured Entra identity or the existing PAT.
 
 ## Versions and tags
 
@@ -101,7 +100,8 @@ the workflow does not pass it. The GitHub release is marked as a pre-release.
 | --- | --- | --- | --- |
 | `build` | | Resolves the tag (push ref or the `tag` input), requires `vX.Y.Z` / `vX.Y.Z-pre`, checks out the tag with full history, requires the tagged commit to be on `origin/main`, runs `scripts/check-version.mjs --tag` (tag = package.json = lockfile, exact CHANGELOG heading, no duplicate flavour of the version), `npm ci --ignore-scripts`, compile, test, `check:package` (what `vsce ls` would ship), `vsce package` once. If the tag already has a GitHub release with the `.vsix`, uses that file instead, after checking it has the same contents as the new package. Uploads the `vsix` artifact and records its SHA-256. | `contents: read` |
 | `openvsx` | build | In environment `openvsx`. `ovsx publish <vsix> --skip-duplicate` with the token in the `OVSX_PAT` environment variable, using the ovsx version locked in `package-lock.json`. The pre-release flag comes from the package. | `contents: read` |
-| `marketplace` | build | In environment `marketplace`. With `vars.AZURE_CLIENT_ID` set: `azure/login` (OIDC), then `vsce publish --packagePath <vsix> --azure-credential --skip-duplicate` (+ `--pre-release`). Without it: the same with the token in the `VSCE_PAT` environment variable instead of `--azure-credential`, plus a deadline warning. | `contents: read`, `id-token: write` |
+| `marketplace` | build | In environment `marketplace`. Publishes the verified VSIX with `--skip-duplicate` and the matching pre-release flag. Uses `vsce publish --oidc` when `MARKETPLACE_TRUSTED_PUBLISHING=true`, otherwise Entra ID when `AZURE_CLIENT_ID` is set, otherwise `VSCE_PAT`. | `contents: read`, `id-token: write` |
+| `check-trusted-publishing` | Manual verification input only | Exchanges a GitHub OIDC token for a short-lived Marketplace credential. The build, both store uploads and GitHub release are skipped. | `id-token: write` |
 | `release` | all three | Runs if `build` succeeded and at least one store job succeeded. Creates or updates the GitHub release with the `.vsix`, its SHA-256, links to both stores and, per store, whether this run uploaded the file or the store already had the version; writes the same to the job summary. | `contents: write` |
 
 `openvsx` and `marketplace` do not depend on each other: one store failing
@@ -176,22 +176,35 @@ not set".
 | Name | Kind | Used by | Notes |
 | --- | --- | --- | --- |
 | `OVSX_PAT` | secret: `openvsx` environment (recommended) or repository | `openvsx` | Open VSX access token (open-vsx.org → Settings → Access Tokens) for a member of namespace `mnemoverse`. **Not** on the `marketplace` environment. |
-| `VSCE_PAT` | secret: `marketplace` environment or repository | `marketplace` (fallback), `marketplace-auth-check` | Azure DevOps PAT, organization "All accessible organizations", scope Marketplace → Manage. **Stops working 2026-12-01.** Delete after the Entra switch. |
-| `AZURE_CLIENT_ID` | variable: repository or `marketplace` environment | `marketplace`, `marketplace-auth-check` | Client ID of the user-assigned managed identity. Setting it switches the Marketplace job from the PAT to Entra ID, so set it only after `marketplace-auth-check` passes with the identity (owner checklist, step 7). |
+| `VSCE_PAT` | secret: `marketplace` environment or repository | `marketplace` (fallback), `marketplace-auth-check` | Azure DevOps PAT, organization "All accessible organizations", scope Marketplace → Manage. Remove after a successful release with federated authentication. |
+| `MARKETPLACE_TRUSTED_PUBLISHING` | variable: repository or `marketplace` environment | `marketplace` | Set to `true` after the policy check succeeds. |
+| `AZURE_CLIENT_ID` | variable: repository or `marketplace` environment | `marketplace`, `marketplace-auth-check` | Client ID of the user-assigned managed identity. Used when Trusted Publishing is disabled. Set after the identity passes `marketplace-auth-check`. |
 | `AZURE_TENANT_ID` | variable | same | Entra tenant (directory) ID of that identity. |
 
 Client and tenant IDs are identifiers, not secrets, so they are variables.
 
-## Owner checklist: Marketplace publishing without a PAT (before 2026-12-01)
+## Marketplace Trusted Publishing
 
-The replacement for the PAT is Microsoft Entra ID: a user-assigned managed
-identity that trusts this repository's GitHub Actions through a federated
-credential and is a member of publisher Mnemoverse. `vsce publish
---azure-credential` then uses the Azure CLI session that `azure/login` opens.
-Microsoft documents the Marketplace side for Azure Pipelines; the GitHub
-Actions form used here is the one `github/vscode-codeql` publishes with.
-Everything on the workflow side is already in place; these steps need account
-access. Aim to finish by mid-November.
+1. In GitHub, restrict the `marketplace` environment to branch `main` and tag
+   pattern `v*` under **Deployment branches and tags → Selected**.
+2. Open [publisher Mnemoverse](https://marketplace.visualstudio.com/manage/publishers/Mnemoverse).
+   Under **Trusted Publishing → Create**, enter owner `mnemoverse`, repository
+   `mnemoverse-vscode`, workflow `publish.yml` and environment `marketplace`.
+3. Run **Actions → publish → Run workflow** on `main` with
+   **Test the Marketplace Trusted Publishing policy only** selected and the tag
+   empty. The verification job exchanges a token under the same workflow and
+   environment as a release. A green check confirms the publisher accepted
+   that identity. [Microsoft's setup instructions](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing).
+4. Set `MARKETPLACE_TRUSTED_PUBLISHING=true` on the `marketplace` environment.
+   On the next planned release, check the **Publish with Marketplace Trusted
+   Publishing** step and the store listing. Then remove the superseded PAT.
+   To restore the previous credential selection, unset the variable while that
+   credential is still valid. Each job only tries the selected credential.
+
+## Alternative setup for Microsoft Entra ID
+
+With Trusted Publishing disabled, this workflow also supports a user-assigned
+managed identity with a GitHub federated credential and publisher membership.
 
 1. **Azure subscription** in the Mnemoverse Entra tenant. A managed identity is
    an Azure resource, so it needs one. Pay-as-you-go sign-up asks for a card;
@@ -248,24 +261,14 @@ access. Aim to finish by mid-November.
    Run `marketplace-auth-check` once more with empty inputs to confirm the
    variables.
 9. **Prove a real publish** with the next pre-release (for example
-   `v0.3.0-pre`). In the `marketplace` job log, the "Publish (Entra ID)" step
+   `v0.3.0-pre`). In the `marketplace` job log, the "Publish with Entra ID" step
    should run and end with `Published Mnemoverse.mnemoverse-vscode v0.3.0`.
    If it fails, delete the two variables to fall back to `VSCE_PAT` while it
    still works, fix, and re-run the failed job.
 10. **Remove the PAT**: delete the `VSCE_PAT` secret, and revoke the token in
     Azure DevOps (*User settings → Personal access tokens → Revoke*).
 
-### Watch: trusted publishing (`vsce publish --oidc`)
-
-`@vscode/vsce` 4.0.0, which this repo uses, contains a hidden `--oidc` option
-for GitHub trusted publishing. With it, the Marketplace job would need only
-`id-token: write`: no Azure subscription, identity or profile id. As of
-2026-09-23 the Marketplace side is not live (its token-exchange endpoint
-returns 404, and Microsoft said on 2026-09-14 that it is not complete). Do not
-wait for it past about 2026-11-01. If it ships first, the switch is: register
-the repository as a trusted publisher on the Marketplace, then in
-`publish.yml` replace the `azure/login` step and `--azure-credential` with
-`--oidc`.
+### Open VSX
 
 `ovsx` 1.2 also has a `--trusted-publishing` option for Open VSX. Whether
 open-vsx.org accepts it for the `mnemoverse` namespace has not been checked;
