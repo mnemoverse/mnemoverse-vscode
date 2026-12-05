@@ -198,8 +198,9 @@ Client and tenant IDs are identifiers, not secrets, so they are variables.
 4. Set `MARKETPLACE_TRUSTED_PUBLISHING=true` on the `marketplace` environment.
    On the next planned release, check the **Publish with Marketplace Trusted
    Publishing** step and the store listing. Then remove the superseded PAT.
-   To restore the previous credential selection, unset the variable while that
-   credential is still valid. Each job only tries the selected credential.
+   To restore the previous credential selection, set the `marketplace`
+   environment variable `MARKETPLACE_TRUSTED_PUBLISHING=false` while the
+   previous credential is still valid. This overrides any repository value.
 
 ## Alternative setup for Microsoft Entra ID
 
